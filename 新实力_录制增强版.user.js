@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         新实力·录制增强版
 // @namespace    local.qnyh.qidian
-// @version      1.2.5
+// @version      1.3.3
 // @description  新实力视频下载+录制正式版：⑦一键直下（B站贴BV号/链接→官方API取mp4单文件；抖音页自动解析当前视频无水印原画质→均直接存桌面，最快最稳，绕开抓段/录屏/合并）；①-⑤下载功能原样保留（⑤分段合并默认折叠，非B站站点仍可用）；⑥录制重大升级——标签页录屏、区域框选不压暗、录制条自动吸附播放器控制条、👁隐藏/Alt+H恢复/Alt+R停止、整段总时长倒计时到0自动停、固定存浏览器默认下载目录(桌面)、录完音量恢复原样。下载侧：新页面只先分类不动作等用户选择；换页/换集清空旧页捕获保障内容纯正；开开关才抓；必须真实听完到片尾才允许合并；抖音页分段嗅探/缓存/面板重计算全部豁免；音盒本地页(127.0.0.1:8093)整页豁免只留⑥录制；⑦B站/抖音(含图文笔记N张图)直下带真实字节进度条；⤓悬浮按钮默认停靠屏幕右上角（只露8px把手，鼠标碰即滑出，右键切换停靠/自由）。
 // @license      GPL-3.0-only
 // 有意省略说明（非漏写，勿补）：@match/@include 省略＝全站注入，本脚本靠内部 HOST 判断在爱奇艺/腾讯/抖音等多站亮功能，写了会锁死站点；@run-at 省略＝内部已用 DOMContentLoaded+readyState 自己处理注入时机，start/end 都兼容；@connect 省略＝视频直链来自海量 CDN 节点无法枚举，不写 GM_xmlhttpRequest 才能访问任意 CDN，写了 CDN 一换下载即废。通用脚本检查器报"缺这四项"属误报。
@@ -63,6 +63,7 @@
     groupAutoLast: 0,
     groupInit: { video: null, audio: null },  // fMP4 init 段字节（按轨，组间共享）
     groupFiles: [],          // 本会话已落盘的分组 mp4 文件名（完整版合并成功后提示用户可删除）
+    m3u8Cache: new Map(),    // m3u8/mpd 清单文本缓存（播放器加载时顺带存下来，绕开防盗链重请求）
     // 钩子是否已装（防止重复包装 fetch/XHR/MSE）
     fetchHooked: false,
     xhrHooked: false,
@@ -664,6 +665,13 @@
             let ctF = "";
             try { ctF = String((response.headers && response.headers.get && response.headers.get("content-type")) || ""); } catch (e) {}
             sniffUrl(responseUrl, range, ctF, "video");
+            // 【m3u8 清单缓存】播放器加载 m3u8 时顺手把清单文本存下来——很多影视站 m3u8 有防盗链，
+            // 事后重新请求会被拦，用播放器已加载的这份解析最可靠（下载时优先取缓存）
+            try {
+              if (/(\.m3u8|\.mpd)(\?|#|$)/i.test(responseUrl) || /mpegurl|dash\+xml/i.test(ctF)) {
+                if (response.clone) response.clone().text().then((t) => { if (t && t.length) state.m3u8Cache.set(responseUrl, t); }).catch(() => {});
+              }
+            } catch (eM3) {}
             // 【B站 init 直抓】init 段字节必须在抓取当下存下来——合并时重新拉常因签名过期失败导致缺 moov。
             // URL 含 init 的 .m4s（B站 DASH init），clone 读字节，验证 ftyp+moov 直接存 groupInit。
             try {
@@ -738,6 +746,15 @@
           let ctX = "";
           try { ctX = typeof xhr.getResponseHeader === "function" ? String(xhr.getResponseHeader("content-type") || "") : ""; } catch (e) {}
           sniffUrl(responseUrl, range, ctX, "video");
+          // 【m3u8 清单缓存】XHR 通道同理：清单文本当场存，绕开防盗链重请求
+          try {
+            if (/(\.m3u8|\.mpd)(\?|#|$)/i.test(responseUrl) || /mpegurl|dash\+xml/i.test(ctX)) {
+              let txt = "";
+              try { if (xhr.responseType === "" || xhr.responseType === "text") txt = xhr.responseText || ""; } catch (eT) {}
+              if (!txt && typeof xhr.response === "string") txt = xhr.response;
+              if (txt && txt.indexOf("#EXTM3U") >= 0) state.m3u8Cache.set(responseUrl, txt);
+            }
+          } catch (eM3) {}
           // 【B站 init 直抓】XHR 通道同理：init 段字节当场存，避免合并时重拉签名过期
           try {
             const isInitUrl = /(^|[\/._-])init([._-](mp4|m4s|ts))?([?#]|$)/i.test(responseUrl) || /\.m4s(\?|#|$)/i.test(responseUrl);
@@ -1060,6 +1077,32 @@
     } catch (e) { log.warn("解锁异常:", e && e.message); }
   }
 
+  // 换页拦截提示（带解除入口）：被拦时直接给"解除锁定，放弃本次抓取"按钮——
+  // 用户不用回面板找开关；解除后已抓数据仍保留（可回面板点合并），换视频后自动清（保纯正）
+  function showNavBlockNotice() {
+    try {
+      let b = document.getElementById("qidian-navnotice");
+      if (!b) {
+        b = document.createElement("div");
+        b.id = "qidian-navnotice";
+        b.style.cssText = "position:fixed;left:50%;bottom:120px;transform:translateX(-50%);z-index:2147483647;max-width:88%;padding:10px 16px;border-radius:10px;font-size:13px;color:#fff;background:rgba(180,120,20,.95);box-shadow:0 4px 16px rgba(0,0,0,.3);display:flex;align-items:center;gap:12px;pointer-events:auto;";
+        b.innerHTML = '<span>🚫 分段已抓全，合并完成前不能换视频/换页</span>' +
+          '<a href="javascript:;" id="qidian-navfree" style="color:#ffe58f;font-weight:700;text-decoration:underline;white-space:nowrap;">解除锁定，放弃本次抓取</a>';
+        document.body.appendChild(b);
+        b.querySelector("#qidian-navfree").addEventListener("click", () => {
+          try {
+            unlockPlayer(); navBlockRelease();
+            log.info("用户手动解除抓全锁定（已抓数据保留，面板合并按钮仍可用）");
+            toast("已解除锁定。已抓数据保留，想合并可回面板点蓝色按钮；换视频后自动清空", "");
+          } catch (eR) {}
+          try { b.remove(); } catch (eR2) {}
+        });
+      }
+      clearTimeout(b.__t);
+      b.__t = setTimeout(() => { try { b.remove(); } catch (e) {} }, 8000);
+    } catch (e) {}
+  }
+
   // 换页拦截：抓全未合并期间防内部自动连播/跳转；解锁时一并撤掉
   function navBlock(on) {
     state.navBlock = !!on;
@@ -1091,7 +1134,7 @@
           if (u.origin !== location.origin) return;
           if (u.pathname === location.pathname && u.search === location.search) return;
           e.preventDefault(); e.stopPropagation();
-          toast("🚫 合并完成前不能换视频/换页", "warn");
+          showNavBlockNotice();
         };
         document.addEventListener("click", state.__navClick, true);
       }
@@ -1107,8 +1150,8 @@
             return true;
           } catch (er) { return false; }
         };
-        history.pushState = function (...args) { if (blocked(args[2])) { toast("🚫 合并完成前不能换页", "warn"); return; } return state.__navOrigPush.apply(this, args); };
-        history.replaceState = function (...args) { if (blocked(args[2])) { toast("🚫 合并完成前不能换页", "warn"); return; } return state.__navOrigReplace.apply(this, args); };
+        history.pushState = function (...args) { if (blocked(args[2])) { showNavBlockNotice(); return; } return state.__navOrigPush.apply(this, args); };
+        history.replaceState = function (...args) { if (blocked(args[2])) { showNavBlockNotice(); return; } return state.__navOrigReplace.apply(this, args); };
       }
     } else {
       if (state.__navUnload) { window.removeEventListener("beforeunload", state.__navUnload, true); state.__navUnload = null; }
@@ -2373,6 +2416,169 @@
     } catch (e) { toast("下载失败：" + (e && e.message), "error"); }
   }
 
+  // ===== m3u8(HLS) 解析下载：把播放列表解析成真实分片，全部下载后合并成 mp4 =====
+  // 流程：拉 m3u8 文本 → 若是 master 播放列表(含 EXT-X-STREAM-INF)选最高码率子清单 → 拉子清单 →
+  // 解析 EXT-X-MAP(init 段) 与所有 ts/m4s 分片 URL（相对地址按清单地址补全）→ 逐个下载 → mux 合并 → 落盘
+  // 相对 URL 补全
+  function absUrl(u, base) {
+    try { return new URL(u, base).href; } catch (e) { return u; }
+  }
+  function bytesToText(u8) {
+    try { return new TextDecoder("utf-8").decode(u8); } catch (e) { return ""; }
+  }
+  // 拉文本（带 Referer）
+  async function fetchText(url) {
+    const u8 = await fetchBytes(url, null, null);
+    return u8 && u8.length ? bytesToText(u8) : "";
+  }
+
+  // 取分片字节（多 Referer 兜底）：有些影视站 CDN 校验来源头，页面 Referer 不通就试空 Referer / 站点根 Referer。
+  // 任一通道拿到且字节有效即返回；全部失败返回 null。
+  async function fetchSegSmart(url) {
+    const tries = [
+      { Referer: window.location.href },
+      {},                                   // 空头（部分 CDN 只认无障碍请求）
+      { Referer: (() => { try { return new URL(url).origin + "/"; } catch (e) { return ""; } })() },
+    ];
+    for (const headers of tries) {
+      const u8 = await new Promise((resolve) => {
+        try {
+          if (!_GMxhr) { resolve(null); return; }
+          _GMxhr({
+            method: "GET", url: url, headers: headers,
+            responseType: "arraybuffer",
+            onload: (r) => { try { const ok = (r.status >= 200 && r.status < 400); resolve(ok && r.response && r.response.byteLength ? new Uint8Array(r.response) : null); } catch (e) { resolve(null); } },
+            onerror: () => resolve(null), ontimeout: () => resolve(null),
+          });
+        } catch (e) { resolve(null); }
+      });
+      if (u8 && u8.byteLength && segBytesValid(u8)) return u8;
+    }
+    return null;
+  }
+
+  async function downloadM3u8(it, $progress) {
+    const setP = (pct, txt) => {
+      try {
+        if (!$progress) return;
+        const bar = $progress.querySelector("span"); const em = $progress.querySelector("em");
+        if (bar && typeof pct === "number") bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+        if (em && txt) em.textContent = txt;
+      } catch (e) {}
+    };
+    try {
+      if (state.merging) { toast("已有合并任务进行中，请稍候", "warn"); return; }
+      let m3u8Url = it && it.url;
+      if (!m3u8Url) throw new Error("无 m3u8 地址");
+      setP(2, "读取播放列表…");
+      // 优先用播放器加载时缓存的清单（绕开 m3u8 防盗链重请求）；没有才现拉
+      let masterText = state.m3u8Cache.get(m3u8Url) || "";
+      if (!masterText || masterText.indexOf("#EXTM3U") < 0) {
+        masterText = await fetchText(m3u8Url);
+      }
+      if (!masterText || masterText.indexOf("#EXTM3U") < 0) throw new Error("拿不到有效的 m3u8 内容（清单有防盗链/需登录，或该地址不是标准 m3u8——可改用⑥视频录制）");
+      let mediaUrl = m3u8Url, mediaText = masterText;
+      // master 播放列表：选最高 BANDWIDTH 的子清单
+      if (/#EXT-X-STREAM-INF/i.test(masterText)) {
+        const lines = masterText.split(/\r?\n/);
+        let bestBw = -1, bestUri = "";
+        for (let i = 0; i < lines.length; i++) {
+          const m = /#EXT-X-STREAM-INF:.*?BANDWIDTH=(\d+)/i.exec(lines[i]);
+          if (m) {
+            let j = i + 1;
+            while (j < lines.length && (lines[j].trim() === "" || lines[j].trim().startsWith("#"))) j++;
+            if (j < lines.length && parseInt(m[1], 10) > bestBw) { bestBw = parseInt(m[1], 10); bestUri = lines[j].trim(); }
+          }
+        }
+        if (bestUri) {
+          mediaUrl = absUrl(bestUri, m3u8Url);
+          setP(5, "读取高清子清单…");
+          mediaText = state.m3u8Cache.get(mediaUrl) || "";
+          if (!mediaText || mediaText.indexOf("#EXTM3U") < 0) mediaText = await fetchText(mediaUrl);
+          if (!mediaText || mediaText.indexOf("#EXTM3U") < 0) throw new Error("子清单读取失败（防盗链拦截，可改用⑥视频录制）");
+        } else { mediaUrl = m3u8Url; mediaText = masterText; }
+      }
+      // 解析分片、init、加密
+      const segUrls = [];
+      let initUrl = "";
+      let encMethod = "NONE";
+      const lines2 = mediaText.split(/\r?\n/);
+      for (const raw of lines2) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (/^#EXT-X-KEY:/i.test(line)) {
+          const mm = /METHOD=([A-Z0-9\-]+)/i.exec(line);
+          if (mm) encMethod = mm[1].toUpperCase();
+        } else if (/^#EXT-X-MAP:/i.test(line)) {
+          const mu = /URI="([^"]+)"/i.exec(line);
+          if (mu) initUrl = absUrl(mu[1], mediaUrl);
+        } else if (line.charAt(0) !== "#") {
+          segUrls.push(absUrl(line, mediaUrl));
+        }
+      }
+      if (!segUrls.length) throw new Error("清单里没有分片地址");
+      if (encMethod !== "NONE" && encMethod !== "") throw new Error("该流已加密（" + encMethod + "），暂不支持自动解密；可改用⑥视频录制");
+      log.info("m3u8 解析完成：分片 " + segUrls.length + " 个，init " + (initUrl ? "有" : "无"));
+      // 预取缓存表：播放器播放/直抓时脚本已把分片字节存进 segBytesCache，能命中就直接用（不重复请求）
+      const cacheGet = (u) => { try { const ck = segKey(u, {}); return state.segBytesCache.get(ck) || null; } catch (e) { return null; } };
+      // 小样本探测（最多取 4 个未缓存分片）：判断该 CDN 是否对脚本直连全面拒绝。
+      // 全失败 → 立刻给出明确提示（避免对 2000+ 分片空跑，让人以为"一闪"）
+      const probeIdxs = [];
+      for (let i = 0; i < segUrls.length && probeIdxs.length < 4; i++) { if (!cacheGet(segUrls[i])) probeIdxs.push(i); }
+      if (probeIdxs.length) {
+        setP(6, "探测分片可用性…");
+        let probeOk = 0;
+        for (const pi of probeIdxs) { const b = await fetchSegSmart(segUrls[pi]); if (b) probeOk++; }
+        if (probeOk === 0) {
+          throw new Error("该站分片有防盗链：脚本直连被 CDN 全面拒绝（清单能读、分片拿不到）。这类站请改用⑥视频录制（边看边录）——" + segUrls.length + " 片太长也不适合逐片缓存");
+        }
+        log.info("分片探测：" + probeOk + "/" + probeIdxs.length + " 可用，开始全量下载");
+      }
+      // 逐个下载分片：优先复用已直抓进缓存的字节；未命中的用多 Referer 兜底请求。
+      // 连续失败超过阈值立即中止（防盗链站不必空跑到底）
+      const segBytes = [];
+      let ok = 0, fail = 0, fromCache = 0, consecFail = 0;
+      const maxConsecFail = Math.max(6, Math.floor(segUrls.length * 0.02));
+      for (let i = 0; i < segUrls.length; i++) {
+        let b = cacheGet(segUrls[i]);
+        if (b && b.length) fromCache++;
+        else { b = await fetchSegSmart(segUrls[i]); }
+        if (b && b.length) { segBytes.push(b); ok++; consecFail = 0; }
+        else { fail++; consecFail++; }
+        setP(6 + Math.round((i + 1) / segUrls.length * 86), "下载分片 " + (i + 1) + "/" + segUrls.length + "（成功 " + ok + (fromCache ? "，缓存 " + fromCache : "") + "，失败 " + fail + "）");
+        if (consecFail >= maxConsecFail) {
+          throw new Error("连续 " + consecFail + " 片失败，疑似防盗链/链接过期（已成功 " + ok + "/" + segUrls.length + "）。请改用⑥视频录制");
+        }
+      }
+      if (!segBytes.length) throw new Error("没有下载到任何分片，可改用⑥视频录制");
+      setP(92, "合并封装中…");
+      const m = MB();
+      // 判断 ts 还是 fMP4：以 init 段存在或首片 moof/ftyp 判断
+      let fm4s = false;
+      if (initUrl) fm4s = true;
+      else for (const b of segBytes) { if (b.length < 12) continue; const box = String.fromCharCode(b[4], b[5], b[6], b[7]); if (box === "ftyp" || box === "styp" || box === "moof") { fm4s = true; break; } }
+      let buffer;
+      if (fm4s) {
+        const segItems2 = [];
+        if (initUrl) { const ib = await fetchBytes(initUrl, null, null); if (ib && ib.length) segItems2.push({ mediaType: "video", bytes: ib }); }
+        segBytes.forEach((b) => segItems2.push({ mediaType: "video", bytes: b }));
+        buffer = await muxSegmentsToMp4(m, segItems2);
+      } else {
+        buffer = await muxTsToMp4(m, segBytes);
+      }
+      setP(99, "写入文件…");
+      const baseName = ((trackTitle() || (it && it.fileName) || "video").replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 50)) || "video";
+      saveBlob(buffer, baseName + "_m3u8.mp4", "video/mp4");
+      setP(100, "完成");
+      toast("已保存 " + baseName + "_m3u8.mp4（" + ok + " 分片）", "success");
+      log.info("m3u8 下载完成，分片", ok, "失败", fail);
+    } catch (e) {
+      log.error("m3u8 下载失败", e);
+      setP(0, "失败");
+      toast("m3u8 下载失败：" + (e && e.message), "error");
+    }
+  }
+
   // ===== 通用直下（真实字节进度）=====
   // 为什么不用 GM_download 拿进度：暴力猴/篡改猴部分版本 GM_download 的 onprogress 不回调，只有开始/结束两态，
   // 进度条永远停在 0%（用户实测反馈）。改用 GM_xmlhttpRequest 自己拉字节：onprogress 稳定、可带 Referer 过防盗链，
@@ -2408,37 +2614,76 @@
       try { if (ok) { opts.onDone && opts.onDone(); } else { opts.onFail && opts.onFail(msg); } } catch (e) {}
     };
     paint();
-    // 没有 GM_xhr 才回退 GM_download（可能拿不到进度，但能下）
-    if (!_GMxhr) {
-      if (!_GM_download) { finish(false, "缺少下载能力（需要暴力猴/TamperMonkey）"); return; }
-      _GM_download({
-        url: opts.url, name: name, headers: { Referer: opts.referer },
-        onload: () => finish(true, "✓ 已下载到桌面：" + name),
-        onerror: (er) => finish(false, "下载失败：" + ((er && er.error) || "未知")),
+    // ===== 页内 fetch 下载通道（B 站直下专用）=====
+    // 面板运行在 bilibili.com 页面上：页内 fetch(credentials:include) 自动带登录 Cookie、真实浏览器 UA、
+    // 完整浏览器指纹——和 B 站播放器自己的分片请求一模一样，up CDN 不可能 403（GM_xhr 跨域无 Cookie 会 403）
+    const runPageFetch = async () => {
+      // credentials 用 omit：跨域到 bilivideo.com 时 CDN 回的是通配 CORS 头（*），
+      // 带 Cookie 的跨域请求会被浏览器 CORS 规则直接拒绝（表现为 fetch 抛错→回退 GM_xhr→403）；
+      // upos 分片下载本身不需要 Cookie，403 出在 URL 风控/Referer，omit 反而能走通
+      const resp = await _unsafe.fetch(opts.url, { credentials: "omit" });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const total = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
+      const reader = resp.body && resp.body.getReader ? resp.body.getReader() : null;
+      if (!reader) {
+        const ab = await resp.arrayBuffer();
+        setP(ab.byteLength, ab.byteLength);
+        saveBlob(new Uint8Array(ab), name, "video/mp4");
+        finish(true, "✓ 已下载到桌面：" + name);
+        return;
+      }
+      const parts = [];
+      let loaded = 0;
+      while (true) {
+        const rd = await reader.read();
+        if (rd.done) break;
+        parts.push(rd.value);
+        loaded += rd.value.byteLength;
+        setP(loaded, total || loaded);
+      }
+      d.total = total || loaded; d.pct = 100; d.loaded = loaded; paint();
+      saveBlob(new Blob(parts), name, "video/mp4");
+      finish(true, "✓ 已下载到桌面：" + name);
+    };
+    const runGm = () => {
+      // 没有 GM_xhr 才回退 GM_download（可能拿不到进度，但能下）
+      if (!_GMxhr) {
+        if (!_GM_download) { finish(false, "缺少下载能力（需要暴力猴/TamperMonkey）"); return; }
+        _GM_download({
+          url: opts.url, name: name, headers: { Referer: opts.referer },
+          onload: () => finish(true, "✓ 已下载到桌面：" + name),
+          onerror: (er) => finish(false, "下载失败：" + ((er && er.error) || "未知")),
+          ontimeout: () => finish(false, "下载超时，可重试"),
+          onprogress: (p) => { try { if (p && p.loaded) setP(p.loaded || 0, p.total || 0); } catch (e) {} },
+        });
+        return;
+      }
+      log.info("直下开始（GM_xhr 字节进度）:", name, String(opts.url).slice(0, 80));
+      _GMxhr({
+        method: "GET", url: opts.url, responseType: "arraybuffer",
+        headers: { Referer: opts.referer, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" },
+        onprogress: (p) => { try { if (p) setP(p.loaded || 0, p.total || 0); } catch (e) {} },
+        onload: (r) => {
+          try {
+            if (!(r.status >= 200 && r.status < 400)) { finish(false, "下载失败：HTTP " + r.status); return; }
+            const ab = r.response;
+            if (!ab || !ab.byteLength) { finish(false, "下载失败：内容为空"); return; }
+            d.total = d.total || ab.byteLength;
+            d.pct = 100; d.loaded = ab.byteLength; paint();
+            saveBlob(ab, name, "video/mp4");
+            finish(true, "✓ 已下载到桌面：" + name);
+          } catch (e) { finish(false, "保存失败：" + ((e && e.message) || e)); }
+        },
+        onerror: () => finish(false, "下载网络错误，可重试"),
         ontimeout: () => finish(false, "下载超时，可重试"),
-        onprogress: (p) => { try { if (p && p.loaded) setP(p.loaded || 0, p.total || 0); } catch (e) {} },
       });
+    };
+    // B 站直下：优先页内 fetch（带登录态，CDN 不拒）；页内通道失败（如 CORS 异常）自动回退 GM_xhr
+    if (opts.usePageFetch && /bilibili\.com/i.test(_unsafe.location.hostname) && typeof _unsafe.fetch === "function") {
+      runPageFetch().catch((ePage) => { log.warn("⑦B站直下 页内通道失败，回退 GM_xhr:", ePage && ePage.message); runGm(); });
       return;
     }
-    log.info("直下开始（GM_xhr 字节进度）:", name, String(opts.url).slice(0, 80));
-    _GMxhr({
-      method: "GET", url: opts.url, responseType: "arraybuffer",
-      headers: { Referer: opts.referer, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" },
-      onprogress: (p) => { try { if (p) setP(p.loaded || 0, p.total || 0); } catch (e) {} },
-      onload: (r) => {
-        try {
-          if (!(r.status >= 200 && r.status < 400)) { finish(false, "下载失败：HTTP " + r.status); return; }
-          const ab = r.response;
-          if (!ab || !ab.byteLength) { finish(false, "下载失败：内容为空"); return; }
-          d.total = d.total || ab.byteLength;
-          d.pct = 100; d.loaded = ab.byteLength; paint();
-          saveBlob(ab, name, "video/mp4");
-          finish(true, "✓ 已下载到桌面：" + name);
-        } catch (e) { finish(false, "保存失败：" + ((e && e.message) || e)); }
-      },
-      onerror: () => finish(false, "下载网络错误，可重试"),
-      ontimeout: () => finish(false, "下载超时，可重试"),
-    });
+    runGm();
   }
 
   // ⑦ 进度条 HTML（始终渲染，display 由 state 控制；onprogress 直接刷 #qd-dl-pct/#qd-dl-bar 即时生效）
@@ -2500,6 +2745,16 @@
   function biliApiGet(url) {
     return new Promise((resolve, reject) => {
       const hdrs = { Referer: "https://www.bilibili.com/", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" };
+      // 页内同域 fetch 优先（面板运行在 bilibili.com 页面上，api.bilibili.com 同域）：
+      // 自动带登录 Cookie（credentials:include）→ 能取到登录态的高清直链；游客 GM_xhr 拿到的流后续下载易 403
+      try {
+        if (/bilibili\.com$/i.test(_unsafe.location.hostname) && typeof _unsafe.fetch === "function") {
+          _unsafe.fetch(url, { credentials: "include" })
+            .then((r) => { if (r.ok) { r.json().then(resolve).catch(() => reject(new Error("接口返回非 JSON"))); } else reject(new Error("HTTP " + r.status)); })
+            .catch((e) => reject(e));
+          return;
+        }
+      } catch (ePage) {}
       if (_GMxhr) {
         _GMxhr({ method: "GET", url, headers: hdrs, timeout: 20000,
           onload: (r) => { if (r.status >= 200 && r.status < 400) { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error("接口返回非 JSON")); } } else reject(new Error("HTTP " + r.status)); },
@@ -2524,25 +2779,57 @@
       const rawTitle = String(info.data.title || bvid).replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 60) || bvid;
       // 2) 取 mp4 单文件直链（fnval=0 → format=mp4）
       setBtn("⏳ 取下载地址…", "#909399");
-      const play = await biliApiGet("https://api.bilibili.com/x/player/playurl?bvid=" + encodeURIComponent(bvid) + "&cid=" + cid + "&qn=64&fnval=0&fourk=0");
+      const onBiliPage = /bilibili\.com$/i.test(_unsafe.location.hostname);
+      // 双线路：主链用标准 PC 参数；主链下载被 CDN 拒（403，大会员视频/风控）时自动换 html5 备用链
+      // （platform=html5 的 mp4 风控宽松，社区验证可下）。qn 固定 64（免费可看档），不冒险请求高权限流
+      const mainUrl = "https://api.bilibili.com/x/player/playurl?bvid=" + encodeURIComponent(bvid) + "&cid=" + cid + "&qn=64&fnval=0&fourk=0";
+      const altUrl = "https://api.bilibili.com/x/player/playurl?bvid=" + encodeURIComponent(bvid) + "&cid=" + cid + "&qn=64&fnval=0&platform=html5&high_quality=1";
+      let play = null;
+      try {
+        play = await biliApiGet(mainUrl);
+        if (!play || play.code !== 0 || !play.data || !(play.data.durl && play.data.durl[0])) play = null;
+      } catch (eM) { play = null; }
+      if (!play) { try { play = await biliApiGet(altUrl); } catch (eA) { play = null; } }
       if (!play || play.code !== 0 || !play.data) throw new Error((play && play.message) || "取播放地址失败");
       const durl = play.data.durl && play.data.durl[0];
       if (!durl || !durl.url) throw new Error("该视频没有可直接下载的 mp4（可能仅限大会员/需登录）");
-      // 3) 下载到桌面（GM_xhr 真实字节进度 → saveBlob 落盘；GM_download 的 onprogress 在部分暴力猴版本不回调）
+      // 3) 下载到桌面（页内 fetch 带登录态/真实指纹，CDN 不 403；GM_xhr 跨域无 Cookie 会 403）
       const fileName = rawTitle + ".mp4";
       setBtn("⏳ 下载中…", "#909399");
       log.info("⑦B站直下 直链到手，开始落盘:", fileName, "大小", Math.round((durl.size || 0) / 1048576) + "MB");
       toast("开始下载：" + fileName, "");
-      downloadWithProgress({
-        kind: "bili", url: durl.url, name: fileName, size: durl.size || 0,
-        referer: "https://www.bilibili.com/video/" + bvid + "/",
-        onDone: () => {
-          // 下载成功自动清空 BV 输入框（state + DOM 同步清，面板重绘后仍是空的）；失败时保留便于重试
-          try { state.__biliBV = ""; const inp = document.getElementById("qd-bv-input"); if (inp) inp.value = ""; } catch (eC) {}
-          setBtn("⬇ 下载到桌面", "#8e44ad"); log.info("⑦B站直下 完成:", fileName);
-        },
-        onFail: (m) => { setBtn("⬇ 下载到桌面", "#8e44ad"); showFatal("B站直下失败：" + m); log.error("⑦B站直下 失败:", m); },
-      });
+      // 单次下载尝试；主链 403 时自动换 html5 备用线路重试一次（仍失败才报错收尾）
+      const tryDl = (durlUrl, durlSize, isAlt) => {
+        downloadWithProgress({
+          kind: "bili", url: durlUrl, name: fileName, size: durlSize || 0,
+          referer: "https://www.bilibili.com/video/" + bvid + "/",
+          usePageFetch: onBiliPage,
+          onDone: () => {
+            // 下载成功自动清空 BV 输入框（state + DOM 同步清，面板重绘后仍是空的）；失败时保留便于重试
+            try { state.__biliBV = ""; const inp = document.getElementById("qd-bv-input"); if (inp) inp.value = ""; } catch (eC) {}
+            setBtn("⬇ 下载到桌面", "#8e44ad"); log.info("⑦B站直下 完成:", fileName);
+          },
+          onFail: (m) => {
+            if (!isAlt && /HTTP 403/.test(m)) {
+              log.warn("⑦B站直下 主链 403，自动换 html5 备用线路重试");
+              setBtn("⏳ 主链被拒，换备用线路…", "#909399");
+              toast("主链被 CDN 拒（403），自动换 html5 备用线路重试…", "");
+              biliApiGet(altUrl).then((p2) => {
+                if (!p2 || p2.code !== 0 || !p2.data || !(p2.data.durl && p2.data.durl[0])) throw new Error("备用线路无可用直链");
+                const d2 = p2.data.durl[0];
+                tryDl(d2.url, d2.size, true);
+              }).catch((eA) => {
+                setBtn("⬇ 下载到桌面", "#8e44ad");
+                showFatal("B站直下失败（备用线路）：" + ((eA && eA.message) || eA));
+                log.error("⑦B站直下 备用线路失败", eA);
+              });
+            } else {
+              setBtn("⬇ 下载到桌面", "#8e44ad"); showFatal("B站直下失败：" + m); log.error("⑦B站直下 失败:", m);
+            }
+          },
+        });
+      };
+      tryDl(durl.url, durl.size, false);
     } catch (e) {
       try { state.__biliDl = null; } catch (eDl) {}
       const msg = (e && e.message) || String(e);
@@ -3009,11 +3296,19 @@
 
   // 真直链判定（沿用旧双响炮口径）：整文件媒体后缀 / 媒体 content-type / 媒体元素发起；
   // js/json/图片/配置等伪媒体不算直链，避免列出来下载后播放器无法识别；
-  // m3u8/mpd 是播放列表不是可播直链（属⑤分段/DASH 体系），剔除后爱奇艺才能正确点亮⑤分段合并
+  // m3u8/mpd 是播放列表不是可播直链（属 m3u8 解析下载 / ⑤分段体系），
+  // 注意 mpeg 规则会误匹配 "mpegurl"（application/vnd.apple.mpegurl 含 mpeg），必须排除
   const RE_DIRECT_EXT = /\.(mp4|m4a|mp3|aac|webm|ogg|oga|opus|flac|wav|wma|m4v|flv)(\?|#|$)/i;
-  const RE_MEDIA_CT = /^(video\/|audio\/)|mp4|aac|mpeg|mp3|webm|ogg|opus|flac|wav/i;
+  const RE_MEDIA_CT = /^(video\/|audio\/)|mp4|aac|mpeg(?!url)|mp3|webm|ogg|opus|flac|wav/i;
+  const RE_PLAYLIST = /(\.m3u8|\.mpd)(\?|#|$)/i;
+  function isPlaylistItem(it) {
+    if (!it) return false;
+    if (RE_PLAYLIST.test(String(it.url || ""))) return true;
+    return /mpegurl|dash\+xml/i.test(String(it.source || ""));
+  }
   function isDirectMedia(it) {
     if (!it || isSegRecord(it)) return false;
+    if (isPlaylistItem(it)) return false;   // 播放列表不是直链
     if (it.parsed) return true; // 本面板解析出的抖音直链/音频，直接可下载
     if (RE_DIRECT_EXT.test(it.url)) return true;
     const ct = String(it.source || "").toLowerCase();
@@ -3025,13 +3320,15 @@
     const v = sources.filter((x) => x.mediaType === "video");
     const a = sources.filter((x) => x.mediaType === "audio");
     const segs = sources.filter((x) => isSegRecord(x));
-    const dash = sources.filter((x) => /\.(mpd|m3u8)(\?|#|$)/i.test(x.url));
-    // 真直链：剔除分段与伪媒体（js/json/图片/配置等）
+    // 播放列表（m3u8/mpd）单独归类：可走 m3u8 解析下载（拉清单→下分片→合并）
+    const playlists = sources.filter(isPlaylistItem);
+    const dash = playlists;
+    // 真直链：剔除分段与伪媒体（js/json/图片/配置/播放列表等）
     const vDirect = v.filter(isDirectMedia);
     const aDirect = a.filter(isDirectMedia);
     // segMode：网络嗅探分段 ≥2，或 MSE 探测计数 ≥2（未开开关时 MSE 只计数不登记，同样代表分段流）
     const segMode = (segs.length >= 2 || (state.mseProbeCount || 0) >= 2) && !vDirect.length;
-    return { v, a, segs, dash, hasV: vDirect.length > 0, hasA: aDirect.length > 0, vDirect, aDirect, segMode };
+    return { v, a, segs, dash, playlists, hasV: vDirect.length > 0, hasA: aDirect.length > 0, vDirect, aDirect, segMode };
   }
 
   function renderPanel() {
@@ -3040,7 +3337,7 @@
     if (!el) {
       el = document.createElement("div");
       el.id = "qidian-panel";
-      el.style.cssText = "position:fixed;right:16px;bottom:172px;z-index:2147483647;width:380px;max-height:70vh;overflow-y:auto;background:#fff;color:#222;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.35);font-size:13px;line-height:1.6;pointer-events:auto;";
+      el.style.cssText = "position:fixed;right:16px;bottom:172px;z-index:2147483647;width:380px;max-height:70vh;overflow:hidden;display:flex;flex-direction:column;background:#fff;color:#222;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.35);font-size:13px;line-height:1.6;pointer-events:auto;";
       const dragHandle = document.createElement("div");
       dragHandle.id = "qidian-panel-handle";
       dragHandle.style.cssText = "height:28px;cursor:move;display:flex;align-items:center;justify-content:center;color:#c0c6d0;font-size:12px;user-select:none;border-bottom:1px solid #f0f2f5;flex:none;position:relative;";
@@ -3059,6 +3356,7 @@
       dragHandle.appendChild(closeBtn);
       const body = document.createElement("div");
       body.id = "qidian-panel-body";
+      body.style.cssText = "flex:1 1 auto;min-height:0;overflow-y:auto;";   // 滚动只发生在内容区：表头/关闭按钮始终固定可见
       el.appendChild(dragHandle);
       el.appendChild(body);
       document.body.appendChild(el);
@@ -3699,10 +3997,16 @@
       "⑤": !dy && cls.segMode,
       "⑥": recActive || (!cls.hasV && !cls.hasA && !cls.segMode),
     };
+    // 胶囊文案：⑤在下载开关已开启时追加"● 已启动"角标（用户敲定：一眼区分"类型识别"和"下载运行中"）
+    const chipLabel = (k) => {
+      let label = CHIP_NAME[k];
+      if (k === "⑤" && autoOn()) label += ' <span style="background:rgba(255,255,255,.28);border-radius:6px;padding:0 5px;margin-left:4px;font-size:11px;">● 已启动</span>';
+      return label;
+    };
     const chipRow = (keys) => '<div style="text-align:center;margin:4px 0;">' + keys.map((k) => {
       const act = activeChips[k];
       return '<span title="' + CHIP_NAME[k] + '" style="display:inline-block;margin:0 6px;padding:1px 9px;border-radius:10px;font-size:12px;line-height:1.8;border:1px solid ' +
-        (act ? CHIP_COLOR[k] : "#d0d7e2") + ";background:" + (act ? CHIP_COLOR[k] : "#f5f7fa") + ";color:" + (act ? "#fff" : "#9aa4b2") + ";font-weight:700;\">" + CHIP_NAME[k] + "</span>";
+        (act ? CHIP_COLOR[k] : "#d0d7e2") + ";background:" + (act ? CHIP_COLOR[k] : "#f5f7fa") + ";color:" + (act ? "#fff" : "#9aa4b2") + ";font-weight:700;\">" + chipLabel(k) + "</span>";
     }).join("") + "</div>";
 
     let html = "";
@@ -3758,7 +4062,28 @@
       html += '</div>';
     }
 
-    // ③ 抖音：直播页不解析；短视频/作品由本面板直接解析直链（见上方地址列表）
+    // m3u8/mpd 播放列表区块：解析清单→下分片→合并成 mp4（纯 HLS 影视站的核心下载方式）
+    if (!dy && cls.playlists && cls.playlists.length) {
+      // 去重（master 与子清单会重复出现同一路径）
+      const seenPl = new Set();
+      const plUniq = cls.playlists.filter((it) => { const k = String(it.url).split("?")[0]; if (seenPl.has(k)) return false; seenPl.add(k); return true; });
+      html += '<div style="padding:10px 14px;border-bottom:1px solid #eee;background:#f0f9ff;"><div style="font-weight:700;margin-bottom:6px;color:#1677ff;">⑦ HLS 播放列表（解析下载成 mp4）</div>' +
+        '<div style="color:#666;font-size:12px;margin-bottom:6px;">抓到 ' + plUniq.length + ' 条 m3u8/mpd 清单——点“解析下载”会自动拉全部分片并合并成完整视频（自动选最高画质）</div>';
+      plUniq.forEach((it, i) => {
+        const isMpd = /\.mpd(\?|#|$)/i.test(it.url);
+        html += '<div style="margin:6px 0;padding:6px 8px;border:1px solid #cfe6ff;border-radius:8px;background:#fff;">' +
+          '<div><span>📄</span><span style="font-weight:700;">' + (isMpd ? "mpd" : "m3u8") + '</span>' +
+          '<span style="color:#999;margin-left:6px;">' + escapeHtml(it.source || "") + '</span></div>' +
+          '<div style="color:#888;font-size:11px;word-break:break-all;">' + escapeHtml(String(it.url).slice(0, 120)) + '</div>' +
+          '<div style="margin-top:4px;"><a href="javascript:;" data-qd-m3u8="' + i + '" style="color:#1677ff;margin-right:12px;font-weight:700;">解析下载</a>' +
+          '<a href="javascript:;" data-qd-m3u8copy="' + i + '" style="color:#8e44ad;">复制地址</a></div>' +
+          '<div data-qd-m3u8-progress="' + i + '" style="margin-top:4px;"><span style="display:inline-block;height:6px;width:0%;background:#67c23a;border-radius:3px;transition:width .2s;"></span><em style="font-style:normal;color:#999;font-size:11px;margin-left:6px;"></em></div>' +
+          '</div>';
+      });
+      html += '</div>';
+      state.__plList = plUniq;
+    }
+
     if (dy && isLiveDouyin()) {
       html += '<div style="padding:10px 14px;border-bottom:1px solid #eee;">' +
         '<div style="font-weight:700;color:#ff2d55;">③ 抖音下载</div>' +
@@ -3885,6 +4210,20 @@
         if (dl) { const arr = (state.__panelCtx && state.__panelCtx.direct) || []; const it = arr[Number(dl.getAttribute("data-qd-dl"))]; if (it) downloadDirect(it, null); return; }
         const cp = t.closest("[data-qd-copy]");
         if (cp) { const arr2 = (state.__panelCtx && state.__panelCtx.direct) || []; const it2 = arr2[Number(cp.getAttribute("data-qd-copy"))]; if (it2) { copyText(it2.url); toast("地址已复制", ""); } return; }
+        const m3u8El = t.closest("[data-qd-m3u8]");
+        if (m3u8El) {
+          const i = Number(m3u8El.getAttribute("data-qd-m3u8"));
+          const plItem = state.__plList && state.__plList[i];
+          if (plItem) { downloadM3u8(plItem, body.querySelector('[data-qd-m3u8-progress="' + i + '"]')); }
+          return;
+        }
+        const m3u8Copy = t.closest("[data-qd-m3u8copy]");
+        if (m3u8Copy) {
+          const i2 = Number(m3u8Copy.getAttribute("data-qd-m3u8copy"));
+          const plItem2 = state.__plList && state.__plList[i2];
+          if (plItem2) { copyText(plItem2.url); toast("m3u8 地址已复制", ""); }
+          return;
+        }
         if (t.closest("[data-qd-merge]")) { const c3 = (state.__panelCtx && state.__panelCtx.cls) || {}; mergeDirectPair(c3.vDirect && c3.vDirect[0], c3.aDirect && c3.aDirect[0]); return; }
         if (t.closest("[data-qd-seg-fold]")) { state.__segFoldOpen = !state.__segFoldOpen; try { renderPanel(); } catch (eF) {} return; }
         if (t.closest("[data-qd-sw]")) { toggleAuto(); return; }
